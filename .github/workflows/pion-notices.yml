@@ -1,0 +1,59 @@
+name: Refresh Pion peer notices
+
+# Dependabot bumps tests/interop/Pion/go.mod without regenerating
+# THIRD_PARTY_NOTICES.txt, and the peer Dockerfile rejects a stale file with
+# `cmp`, so every Pion bump failed Validate. This regenerates the notices in the
+# exact pinned peer image, commits them to the Dependabot branch, and re-runs
+# Validate on the new head (pushes made with GITHUB_TOKEN start no workflows).
+on:
+  pull_request:
+    paths:
+      - tests/interop/Pion/go.mod
+      - tests/interop/Pion/go.sum
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pion-notices-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  refresh:
+    name: Regenerate Pion peer notices
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref }}
+      - name: Regenerate notices in the pinned peer image
+        run: |
+          set -euo pipefail
+          image="$(sed -n '1s/^FROM \([^ ]*\) AS peer$/\1/p' tests/interop/Pion/Dockerfile)"
+          if [ -z "$image" ]; then
+            echo "::error::Could not read the pinned peer image from tests/interop/Pion/Dockerfile"
+            exit 1
+          fi
+          docker run --rm -v "$PWD/tests/interop/Pion:/peer" -w /peer "$image" \
+            sh -c 'go mod download && sh write-notices.sh && chown "$(stat -c %u:%g go.mod)" THIRD_PARTY_NOTICES.txt'
+      - name: Commit refreshed notices and re-run Validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- tests/interop/Pion/THIRD_PARTY_NOTICES.txt; then
+            echo "Notices already match the bumped modules."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- tests/interop/Pion/THIRD_PARTY_NOTICES.txt
+          git commit -m 'test(interop): regenerate Pion peer notices for the dependency bump'
+          git push origin "HEAD:$HEAD_REF"
+          gh workflow run validate.yml --ref "$HEAD_REF"
